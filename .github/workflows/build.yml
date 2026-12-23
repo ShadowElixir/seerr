@@ -1,0 +1,172 @@
+name: Build Seerr
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "00 22 * * *"
+      timezone: "Asia/Beirut"
+
+jobs:
+  check-release:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.get.outputs.version }}
+      node: ${{ steps.get.outputs.node }}
+      tag: ${{ steps.get.outputs.tag }}
+      should_run: ${{ steps.get.outputs.should_run }}
+    steps:
+      - name: Fetch latest Seerr release and newest Node it supports
+        id: get
+        run: |
+          set -euo pipefail
+          VERSION=$(git ls-remote --tags --refs https://github.com/seerr-team/seerr.git 'v*' \
+            | sed 's|.*refs/tags/v||' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+          MAJOR=$(curl -fsSL --retry 5 "https://raw.githubusercontent.com/seerr-team/seerr/v${VERSION}/package.json" \
+            | jq -r .engines.node | grep -oP '\^\K[0-9]+' | sort -n | tail -n1 || true)
+          DIR=latest
+          if [ -n "$MAJOR" ]; then DIR="latest-v${MAJOR}.x"; else echo "::warning::No supported Node version detected, using latest"; fi
+          NODE=$(curl -fsSL --retry 5 "https://nodejs.org/dist/${DIR}/SHASUMS256.txt" \
+            | grep -oP 'node-v\K[0-9.]+(?=-linux-x64\.tar\.xz)')
+          [ -n "$VERSION" ] && [ -n "$NODE" ]
+          TAG="v${VERSION}-node${NODE}"
+          TAGS=$(git ls-remote --tags "https://github.com/${{ github.repository }}.git")
+          {
+            echo "version=$VERSION"
+            echo "node=$NODE"
+            echo "tag=$TAG"
+            if grep -q "refs/tags/${TAG}$" <<< "$TAGS"; then echo "should_run=false"; else echo "should_run=true"; fi
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check-release
+    if: needs.check-release.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    env:
+      VERSION: ${{ needs.check-release.outputs.version }}
+      NODE_VERSION: ${{ needs.check-release.outputs.node }}
+    steps:
+      - name: Install build dependencies
+        run: dnf install -y git gcc-c++ make python3 xz ruby rubygems ruby-devel rpm-build redhat-rpm-config && gem install fpm
+
+      - name: Install Node.js and pnpm
+        run: |
+          FILE="node-v${NODE_VERSION}-linux-x64.tar.xz"
+          curl -fsSLO "https://nodejs.org/dist/v${NODE_VERSION}/${FILE}"
+          curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt" | grep " ${FILE}$" | sha256sum -c -
+          mkdir -p /opt/node && tar -xf "$FILE" -C /opt/node --strip-components=1
+          echo "/opt/node/bin" >> "$GITHUB_PATH"
+
+      - name: Build Seerr
+        run: |
+          git clone --depth 1 --branch "v${VERSION}" https://github.com/seerr-team/seerr.git repo
+          cd repo
+          npm install -g "$(node -p 'require("./package.json").packageManager')"
+          export CI=true CYPRESS_INSTALL_BINARY=0 COMMIT_TAG="$(git rev-parse HEAD)"
+          pnpm install --frozen-lockfile
+          pnpm build
+          pnpm prune --prod --ignore-scripts
+          rm -rf .next/cache
+          echo "{\"commitTag\": \"${COMMIT_TAG}\"}" > committag.json
+
+      - name: Package RPM
+        run: |
+          mkdir -p stage/opt/seerr/node/bin stage/etc/seerr stage/usr/lib/systemd/system
+          cd repo
+          cp -a .next dist node_modules public package.json next.config.mjs seerr-api.yml committag.json LICENSE ../stage/opt/seerr/
+          cd ..
+          cp /opt/node/bin/node stage/opt/seerr/node/bin/
+
+          cat > stage/etc/seerr/seerr.conf <<'CONF'
+          PORT=5055
+          CONF
+
+          cat > stage/usr/lib/systemd/system/seerr.service <<'UNIT'
+          [Unit]
+          Description=Seerr
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          User=seerr
+          Group=seerr
+          StateDirectory=seerr
+          Environment=NODE_ENV=production CONFIG_DIRECTORY=/var/lib/seerr
+          EnvironmentFile=/etc/seerr/seerr.conf
+          WorkingDirectory=/opt/seerr
+          ExecStart=/opt/seerr/node/bin/node dist/index.js
+          Restart=on-failure
+
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+
+          cat > stage/usr/lib/systemd/system/seerr-update.service <<'UNIT'
+          [Unit]
+          Description=Update Seerr
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/bin/dnf -y upgrade https://github.com/${{ github.repository }}/releases/latest/download/seerr.x86_64.rpm
+          UNIT
+
+          cat > stage/usr/lib/systemd/system/seerr-update.timer <<'UNIT'
+          [Unit]
+          Description=Daily Seerr update
+
+          [Timer]
+          OnCalendar=*-*-* 03:00
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+          UNIT
+
+          cat > after-install.sh <<'SH'
+          getent passwd seerr >/dev/null || useradd --system --user-group --home-dir /var/lib/seerr --shell /usr/sbin/nologin seerr
+          systemctl daemon-reload
+          SH
+          cat > after-upgrade.sh <<'SH'
+          systemctl daemon-reload
+          systemctl try-restart seerr.service
+          SH
+          cat > before-remove.sh <<'SH'
+          systemctl disable --now seerr.service seerr-update.timer
+          SH
+
+          fpm -s dir -t rpm -n seerr -a x86_64 \
+            -v "$VERSION" --iteration "node${NODE_VERSION}" \
+            --description "Seerr media request manager" \
+            --url "https://github.com/seerr-team/seerr" --license MIT \
+            --config-files /etc/seerr/seerr.conf \
+            --rpm-rpmbuild-define "_build_id_links none" \
+            --rpm-rpmbuild-define "__strip /bin/true" \
+            --after-install after-install.sh \
+            --after-upgrade after-upgrade.sh \
+            --before-remove before-remove.sh \
+            -p seerr.x86_64.rpm -C stage .
+
+      - uses: actions/upload-artifact@main
+        with:
+          name: seerr-rpm
+          path: seerr.x86_64.rpm
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-release:
+    needs: [check-release, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@main
+        with:
+          name: seerr-rpm
+
+      - uses: softprops/action-gh-release@master
+        with:
+          tag_name: ${{ needs.check-release.outputs.tag }}
+          name: Seerr ${{ needs.check-release.outputs.version }} (Node ${{ needs.check-release.outputs.node }})
+          make_latest: true
+          files: seerr.x86_64.rpm
