@@ -151,6 +151,11 @@ jobs:
           cat > after-install.sh <<'SH'
           getent passwd seerr >/dev/null || useradd --system --user-group --home-dir /var/lib/seerr --shell /usr/sbin/nologin seerr
           systemctl daemon-reload
+          systemctl enable --now seerr.service seerr-update.timer
+          if systemctl is-active --quiet firewalld; then
+            firewall-cmd --add-port=5055/tcp
+            firewall-cmd --permanent --add-port=5055/tcp
+          fi
           SH
           cat > after-upgrade.sh <<'SH'
           systemctl daemon-reload
@@ -158,6 +163,10 @@ jobs:
           SH
           cat > before-remove.sh <<'SH'
           systemctl disable --now seerr.service seerr-update.timer
+          if systemctl is-active --quiet firewalld; then
+            firewall-cmd --remove-port=5055/tcp
+            firewall-cmd --permanent --remove-port=5055/tcp
+          fi
           SH
 
           fpm -s dir -t rpm -n seerr -a ${{ matrix.arch }} \
