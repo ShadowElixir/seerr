@@ -6,6 +6,26 @@ on:
       timezone: "Asia/Beirut"
 
 jobs:
+  generate-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Detect ARM runner label
+        id: arm
+        run: |
+          . /etc/os-release
+          echo "label=ubuntu-${VERSION_ID}-arm" >> "$GITHUB_OUTPUT"
+
+      - name: Build matrix
+        id: set-matrix
+        env:
+          ARM_RUNNER: ${{ vars.ARM_RUNNER_LABEL || steps.arm.outputs.label }}
+        run: |
+          MATRIX=$(jq -nc --arg arm "$ARM_RUNNER" \
+            '[{runner: "ubuntu-latest", arch: "x86_64", node_arch: "x64"}, {runner: $arm, arch: "aarch64", node_arch: "arm64"}]')
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+
   check-release:
     runs-on: ubuntu-latest
     outputs:
@@ -37,9 +57,14 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   build:
-    needs: check-release
+    name: Build RPM (${{ matrix.arch }})
+    needs: [check-release, generate-matrix]
     if: needs.check-release.outputs.should_run == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.generate-matrix.outputs.matrix) }}
     container: fedora:latest
     env:
       VERSION: ${{ needs.check-release.outputs.version }}
@@ -50,7 +75,7 @@ jobs:
 
       - name: Install Node.js and pnpm
         run: |
-          FILE="node-v${NODE_VERSION}-linux-x64.tar.xz"
+          FILE="node-v${NODE_VERSION}-linux-${{ matrix.node_arch }}.tar.xz"
           curl -fsSLO "https://nodejs.org/dist/v${NODE_VERSION}/${FILE}"
           curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt" | grep " ${FILE}$" | sha256sum -c -
           mkdir -p /opt/node && tar -xf "$FILE" -C /opt/node --strip-components=1
@@ -108,7 +133,7 @@ jobs:
 
           [Service]
           Type=oneshot
-          ExecStart=/usr/bin/dnf -y upgrade https://github.com/${{ github.repository }}/releases/latest/download/seerr.x86_64.rpm
+          ExecStart=/usr/bin/dnf -y upgrade https://github.com/${{ github.repository }}/releases/latest/download/seerr.${{ matrix.arch }}.rpm
           UNIT
 
           cat > stage/usr/lib/systemd/system/seerr-update.timer <<'UNIT'
@@ -135,7 +160,7 @@ jobs:
           systemctl disable --now seerr.service seerr-update.timer
           SH
 
-          fpm -s dir -t rpm -n seerr -a x86_64 \
+          fpm -s dir -t rpm -n seerr -a ${{ matrix.arch }} \
             -v "$VERSION" --iteration "node${NODE_VERSION}" \
             --description "Seerr media request manager" \
             --url "https://github.com/seerr-team/seerr" --license MIT \
@@ -145,12 +170,12 @@ jobs:
             --after-install after-install.sh \
             --after-upgrade after-upgrade.sh \
             --before-remove before-remove.sh \
-            -p seerr.x86_64.rpm -C stage .
+            -p seerr.${{ matrix.arch }}.rpm -C stage .
 
       - uses: actions/upload-artifact@main
         with:
-          name: seerr-rpm
-          path: seerr.x86_64.rpm
+          name: seerr-rpm-${{ matrix.arch }}
+          path: seerr.${{ matrix.arch }}.rpm
           if-no-files-found: error
           retention-days: 1
 
@@ -162,11 +187,12 @@ jobs:
     steps:
       - uses: actions/download-artifact@main
         with:
-          name: seerr-rpm
+          pattern: seerr-rpm-*
+          merge-multiple: true
 
       - uses: softprops/action-gh-release@master
         with:
           tag_name: ${{ needs.check-release.outputs.tag }}
           name: Seerr ${{ needs.check-release.outputs.version }} (Node ${{ needs.check-release.outputs.node }})
           make_latest: true
-          files: seerr.x86_64.rpm
+          files: seerr.*.rpm
